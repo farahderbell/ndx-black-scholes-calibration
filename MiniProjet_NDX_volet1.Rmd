@@ -1,0 +1,571 @@
+---
+title: "Mini-projet : Calibration et simulation du modèle de Black–Scholes"
+subtitle: "Volet 1 : Construction de la base de données — Nasdaq-100 (NDX)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+options(xts.warn_dplyr_breaks_lag = FALSE)
+```
+
+**Sous-jacent :** indice Nasdaq-100 (NDX), en USD.
+**Date de cotation :** 30/11/2026.
+**Sources :** historique sur Yahoo Finance (`^NDX`, package `quantmod`) ; chaîne d'options NDX exportée depuis le site du CBOE (`NDX_options_chain.csv`) ; taux sans risque du U.S. Treasury.
+
+Les options NDX sont des options **européennes** sur indice, cotées au CBOE : la formule de Black–Scholes s'applique sans problème d'exercice anticipé.
+
+# Partie 0 : Préparation de l'environnement
+
+```{r}
+#---------------partie 0 : preparation de l'environnement---------------
+
+set.seed(29)
+# setwd("C:/Users/ahmed/OneDrive/Documents/mmm/ndx")
+# (dans le Rmd, le dossier de travail est celui du fichier .Rmd)
+
+library(quantmod)
+library(dplyr)
+
+date_cotation <- as.Date("2026-11-30")
+
+S0 <- 27065.43
+
+sous_jacent <- "NDX"
+symbole_yahoo <- "^NDX"
+devise <- "USD"
+```
+
+> **Analyse :** on fixe la graine aléatoire pour la reproductibilité, ainsi que la date de cotation et le prix du sous-jacent S0 = 27 065,43, relevé sur le CBOE au moment de l'export de la chaîne d'options. Toutes les options sont donc évaluées par rapport à ce même prix.
+
+# Partie 1 : Données historiques du NDX
+
+```{r}
+#---------------partie 1 : donnees historiques NDX---------------
+
+date_debut <- date_cotation - 365 * 2
+date_fin <- date_cotation + 1
+
+NDX <- getSymbols(
+  symbole_yahoo,
+  src = "yahoo",
+  from = date_debut,
+  to = date_fin,
+  auto.assign = FALSE
+)
+
+historique <- data.frame(
+  Date = as.Date(index(NDX)),
+  Close = as.numeric(Cl(NDX))
+)
+
+historique <- na.omit(historique)
+historique <- historique %>% arrange(Date)
+
+cat("Nombre d'observations :", nrow(historique), "\n")
+cat("Premiere date :", min(historique$Date), "\n")
+cat("Derniere date :", max(historique$Date), "\n")
+cat("Dernier cours Yahoo :", tail(historique$Close, 1), "\n")
+cat("Cours CBOE utilise :", S0, "\n")
+
+write.csv(
+  historique,
+  "historical_data_NDX_2026-11-30.csv",
+  row.names = FALSE
+)
+
+plot(
+  historique$Date,
+  historique$Close,
+  type = "l",
+  col = "blue",
+  lwd = 1.5,
+  main = "Evolution du Nasdaq-100",
+  xlab = "Date",
+  ylab = "Cours de cloture"
+)
+```
+
+> **Analyse :**
+>
+> - On dispose de **500 cours de clôture quotidiens**, du 02/12/2024 au 30/11/2026, soit **2 ans** de données, comme demandé. `cat()` affiche les dates sous forme de nombres de jours depuis le 01/01/1970 : 20059 = 02/12/2024 et 20787 = 30/11/2026.
+> - Le dernier cours Yahoo (27 065,43) est **identique** au cours CBOE utilisé : historique et options sont cohérents.
+> - Le NDX passe d'environ 21 165 à 27 065 points, avec un plus haut à 31 224 et un plus bas à 17 090. On voit une forte chute au printemps 2025, puis une hausse et une nouvelle baisse depuis le sommet. **L'indice connaît des phases calmes et des phases très agitées** : cela annonce déjà que la volatilité n'est pas constante.
+
+# Partie 2 : Rendements et volatilité historique
+
+```{r}
+#---------------partie 2 : rendements et volatilite historique---------------
+
+rendements <- diff(log(historique$Close))
+rendements <- na.omit(rendements)
+
+vol_journaliere <- sd(rendements)
+vol_annualisee <- vol_journaliere * sqrt(252)
+mu_annualise <- mean(rendements) * 252
+
+parametres <- data.frame(
+  Parametre = c(
+    "Volatilite journaliere",
+    "Volatilite annualisee",
+    "Rendement moyen annualise"
+  ),
+  Valeur = c(
+    vol_journaliere,
+    vol_annualisee,
+    mu_annualise
+  )
+)
+
+print(parametres)
+
+cat("Volatilite journaliere (%) :", vol_journaliere * 100, "\n")
+cat("Volatilite annualisee (%) :", vol_annualisee * 100, "\n")
+cat("Rendement moyen annualise (%) :", mu_annualise * 100, "\n")
+
+write.csv(
+  parametres,
+  "parametres_historiques_NDX.csv",
+  row.names = FALSE
+)
+
+donnees_rendements <- data.frame(
+  Date = historique$Date[-1],
+  Rendement = as.numeric(rendements)
+)
+
+write.csv(
+  donnees_rendements,
+  "rendements_NDX.csv",
+  row.names = FALSE
+)
+```
+
+> **Analyse :**
+>
+> - Les log-rendements sont R_k = ln(S_k / S_(k-1)). La volatilité journalière est de **1,49 %**, soit une **volatilité annualisée de 23,6 %** (× √252, car le NDX cote 252 jours par an).
+> - Le rendement moyen annualisé est de **12,4 %** par an sur la période.
+> - Le plus gros mouvement journalier est **+11,4 % le 09/04/2025**, un rebond après les fortes baisses du début avril 2025. La pire journée est **−6,6 % le 05/11/2026**. Dans une loi normale de volatilité 1,49 % par jour, un mouvement de +11 % (plus de 7 écarts-types) serait pratiquement impossible : c'est un premier signe de **queues épaisses**, étudiées au volet 3.
+> - Cette volatilité historique σ̂ = 23,6 % servira de **première estimation de σ** dans le volet 2.
+
+# Partie 3 : Importation des données CBOE
+
+```{r}
+#---------------partie 3 : importation des donnees CBOE---------------
+
+options_brutes <- read.csv(
+  "NDX_options_chain.csv",
+  skip = 2,
+  header = TRUE,
+  check.names = TRUE,
+  stringsAsFactors = FALSE
+)
+
+cat("Nombre de lignes :", nrow(options_brutes), "\n")
+cat("Nombre de colonnes :", ncol(options_brutes), "\n")
+
+print(names(options_brutes))
+```
+
+> **Analyse :** le fichier CBOE contient **1 963 lignes** (une ligne par prix d'exercice et par échéance) et **22 colonnes**. Chaque ligne donne le **call** (colonnes de gauche) et le **put** (colonnes de droite, suffixe `.1`) de même strike, avec le dernier prix (*Last Sale*), le **bid**, l'**ask**, le volume, la volatilité implicite (IV), les grecs (delta, gamma) et les positions ouvertes (*Open Interest*). Les deux premières lignes du fichier (en-tête CBOE avec le cours du NDX) sont sautées avec `skip = 2`.
+
+# Partie 4 : Sélection des 3 maturités
+
+```{r}
+#---------------partie 4 : selection des 3 maturites---------------
+
+mois <- c(
+  Jan = "01", Feb = "02", Mar = "03",
+  Apr = "04", May = "05", Jun = "06",
+  Jul = "07", Aug = "08", Sep = "09",
+  Oct = "10", Nov = "11", Dec = "12"
+)
+
+dates <- strsplit(
+  trimws(options_brutes$Expiration.Date),
+  "\\s+"
+)
+
+dates_converties <- vapply(
+  dates,
+  function(x) {
+    if (length(x) < 4 || is.na(mois[x[2]])) {
+      return(NA_character_)
+    }
+
+    paste(x[4], mois[x[2]], x[3], sep = "-")
+  },
+  character(1)
+)
+
+options_brutes$Date_echeance <- as.Date(dates_converties)
+
+correspondance_dates <- data.frame(
+  Date_echeance = as.Date(c(
+    "2026-12-18",
+    "2027-01-15",
+    "2027-03-19"
+  )),
+  Maturity = c(
+    "Dec2026",
+    "Jan2027",
+    "Mar2027"
+  )
+)
+
+options_selectionnees <- merge(
+  options_brutes,
+  correspondance_dates,
+  by = "Date_echeance"
+)
+
+cat("Nombre de lignes selectionnees :", nrow(options_selectionnees), "\n")
+print(table(options_selectionnees$Maturity))
+```
+
+> **Analyse :**
+>
+> - Les dates CBOE (« Fri Dec 18 2026 ») sont converties au format date de R (2026-12-18).
+> - On retient **3 maturités mensuelles standard** (3e vendredi du mois) : **18/12/2026 (18 jours), 15/01/2027 (46 jours) et 19/03/2027 (109 jours)**. Cela couvre le court et le moyen terme, comme le demande le sujet (au moins trois maturités).
+> - On garde **938 lignes** de strikes : 487 pour décembre, 334 pour janvier et 117 pour mars. **Plus l'échéance est proche, plus il y a de strikes cotés**, car c'est là que le marché est le plus actif.
+
+# Partie 5 : Conversion des données numériques
+
+```{r}
+#---------------partie 5 : conversion des donnees numeriques---------------
+
+convertir_numerique <- function(x) {
+  x <- trimws(as.character(x))
+  x[x %in% c("", "-", "NA", "N/A")] <- NA
+  x <- gsub(",", ".", x, fixed = TRUE)
+  as.numeric(x)
+}
+
+colonnes_num <- c(
+  "Last.Sale", "Bid", "Ask", "Volume",
+  "IV", "Delta", "Gamma", "Open.Interest",
+  "Strike", "Last.Sale.1", "Bid.1", "Ask.1",
+  "Volume.1", "IV.1", "Delta.1", "Gamma.1",
+  "Open.Interest.1"
+)
+
+for (colonne in colonnes_num) {
+  options_selectionnees[[colonne]] <-
+    convertir_numerique(options_selectionnees[[colonne]])
+}
+
+print(colSums(is.na(options_selectionnees)))
+```
+
+> **Analyse :** toutes les colonnes de prix, de volume et de grecs sont converties en nombres (les cases vides ou « - » deviennent `NA`). Le comptage des `NA` donne **0 partout** : le fichier CBOE est **complet**, aucune valeur n'est manquante ou illisible.
+
+# Partie 6 : Construction de la base Calls / Puts
+
+```{r}
+#---------------partie 6 : construction de la base Calls / Puts---------------
+
+options_calls <- data.frame(
+  Date_echeance = options_selectionnees$Date_echeance,
+  Maturity = options_selectionnees$Maturity,
+  Symbole = options_selectionnees$Calls,
+  Type = "Call",
+  Strike = options_selectionnees$Strike,
+  Last = options_selectionnees$Last.Sale,
+  Bid = options_selectionnees$Bid,
+  Ask = options_selectionnees$Ask,
+  Volume = options_selectionnees$Volume,
+  IV = options_selectionnees$IV,
+  Open_Interest = options_selectionnees$Open.Interest
+)
+
+options_puts <- data.frame(
+  Date_echeance = options_selectionnees$Date_echeance,
+  Maturity = options_selectionnees$Maturity,
+  Symbole = options_selectionnees$Puts,
+  Type = "Put",
+  Strike = options_selectionnees$Strike,
+  Last = options_selectionnees$Last.Sale.1,
+  Bid = options_selectionnees$Bid.1,
+  Ask = options_selectionnees$Ask.1,
+  Volume = options_selectionnees$Volume.1,
+  IV = options_selectionnees$IV.1,
+  Open_Interest = options_selectionnees$Open.Interest.1
+)
+
+options_final <- rbind(
+  options_calls,
+  options_puts
+)
+
+options_final <- options_final %>%
+  filter(
+    !is.na(Symbole),
+    trimws(Symbole) != ""
+  )
+
+options_final$Date_cotation <- date_cotation
+options_final$Sous_jacent <- sous_jacent
+options_final$Prix_sous_jacent <- S0
+options_final$Devise <- devise
+
+cat("Nombre de contrats :", nrow(options_final), "\n")
+print(table(options_final$Type))
+print(table(options_final$Maturity, options_final$Type))
+```
+
+> **Analyse :** on passe du format CBOE « call et put sur la même ligne » à un format **une ligne = une option**, plus pratique pour les calculs. On obtient **1 876 contrats** : **938 calls et 938 puts**, soit un call et un put pour chaque strike et chaque maturité. On ajoute à chaque ligne la date de cotation, le sous-jacent, S0 et la devise : la base est **auto-documentée**.
+
+# Partie 7 : Sélection des options échangées
+
+```{r}
+#---------------partie 7 : selection des options echangees---------------
+
+options_echangees <- options_final %>%
+  filter(
+    coalesce(Volume, 0) > 0 |
+    coalesce(Open_Interest, 0) > 0
+  )
+
+cat("Options echangees :", nrow(options_echangees), "\n")
+
+options_cotables <- options_echangees %>%
+  filter(
+    !is.na(Bid),
+    !is.na(Ask),
+    Bid > 0,
+    Ask > 0,
+    Ask >= Bid
+  )
+
+cat("Options cotables :", nrow(options_cotables), "\n")
+
+print(table(options_cotables$Maturity, options_cotables$Type))
+```
+
+> **Analyse :**
+>
+> - **Filtre 1, options effectivement échangées** (volume > 0 ou positions ouvertes > 0), comme le demande le sujet : on passe de 1 876 à **1 391 options**. Les 485 options retirées n'ont jamais été traitées : leur prix n'a pas de sens économique.
+> - **Filtre 2, cotation valide** (bid > 0, ask > 0 et ask ≥ bid) : il reste **1 295 options**. Sans bid ou sans ask, on ne peut pas calculer de prix milieu fiable.
+> - Au total, **69 % des contrats** sont conservés. Il reste beaucoup d'options par maturité (727 en décembre, 399 en janvier, 169 en mars), ce qui est largement suffisant pour tracer le smile au volet 2.
+
+# Partie 8 : Calcul du Mid, du spread et de la moneyness
+
+```{r}
+#---------------partie 8 : calcul du Mid, spread et moneyness---------------
+
+options_nettoyees <- options_cotables
+
+options_nettoyees$Mid <- (
+  options_nettoyees$Bid + options_nettoyees$Ask
+) / 2
+
+options_nettoyees$Spread <- (
+  options_nettoyees$Ask - options_nettoyees$Bid
+)
+
+options_nettoyees$Spread_relatif <- (
+  options_nettoyees$Spread / options_nettoyees$Mid
+)
+
+options_nettoyees$Moneyness <- (
+  options_nettoyees$Strike / S0
+)
+
+options_nettoyees$Maturite <- as.numeric(
+  options_nettoyees$Date_echeance - date_cotation
+) / 365
+
+options_nettoyees <- options_nettoyees %>%
+  filter(Maturite > 0)
+
+cat("Nombre de contrats :", nrow(options_nettoyees), "\n")
+
+print(summary(options_nettoyees$Mid))
+print(summary(options_nettoyees$Moneyness))
+print(summary(options_nettoyees$Maturite))
+```
+
+> **Analyse :**
+>
+> - **Choix du prix : le prix milieu (bid + ask) / 2.** Le *last* est le prix de la dernière transaction : elle peut dater de plusieurs heures ou de plusieurs jours, quand le NDX valait autre chose. Le bid et l'ask sont cotés **au même moment** que S0, donc le prix milieu est **cohérent avec S0**.
+> - Les prix milieu vont de **1,30 à 23 012** points (médiane 656) : des options très hors de la monnaie, presque sans valeur, jusqu'aux options très dans la monnaie.
+> - La **moneyness K/S0** va de **0,15 à 1,66** (médiane 1,03), donc des strikes très éloignés de la monnaie. Le spread relatif médian est d'environ **6 % près de la monnaie**, contre **15 à 17 % loin de la monnaie** : les options éloignées sont moins liquides et leur prix est moins précis. **Au volet 2, il sera utile de se limiter à 0,8 < K/S < 1,2** pour le smile.
+> - Les maturités vont de **0,049 an (18 jours) à 0,299 an (109 jours)**.
+
+# Partie 9 : Taux sans risque et dividendes
+
+```{r}
+#---------------partie 9 : taux sans risque et dividendes---------------
+
+# Taux sans risque en USD
+# Source : U.S. Treasury, 30/11/2026
+
+taux_par_maturite <- data.frame(
+  Maturity = c("Dec2026", "Jan2027", "Mar2027"),
+  r = c(0.0428, 0.0429, 0.0437)
+)
+
+# Rendement en dividendes retenu
+q <- 0.007
+
+options_nettoyees <- merge(
+  options_nettoyees,
+  taux_par_maturite,
+  by = "Maturity",
+  all.x = TRUE,
+  sort = FALSE
+)
+
+options_nettoyees$q <- q
+
+print(table(options_nettoyees$Maturity, options_nettoyees$r))
+```
+
+> **Analyse :**
+>
+> - **Taux sans risque :** taux des bons du Trésor américain (U.S. Treasury) au 30/11/2026, **un taux par maturité** : 4,28 % (déc.), 4,29 % (janv.), 4,37 % (mars). C'est plus précis qu'un taux unique, car chaque option est actualisée avec le taux de sa propre échéance. La courbe des taux est presque plate sur ces horizons courts.
+> - **Dividendes :** le NDX est un indice de prix, les dividendes de ses actions ne sont pas réinvestis. On retient un rendement en dividendes **q = 0,7 %** par an, l'ordre de grandeur du rendement en dividendes du Nasdaq-100, faible car ses grandes entreprises technologiques distribuent peu. Il est utilisé dans les bornes de non-arbitrage (S0·e^(−qτ) au lieu de S0).
+> - Le tableau confirme que chaque option a reçu le bon taux.
+
+# Partie 10 : Vérification des bornes de non-arbitrage
+
+```{r}
+#---------------partie 10 : verification des bornes de non-arbitrage---------------
+
+options_nettoyees$Borne_inferieure <- ifelse(
+  options_nettoyees$Type == "Call",
+  pmax(
+    S0 * exp(-q * options_nettoyees$Maturite) -
+      options_nettoyees$Strike *
+      exp(-options_nettoyees$r * options_nettoyees$Maturite),
+    0
+  ),
+  pmax(
+    options_nettoyees$Strike *
+      exp(-options_nettoyees$r * options_nettoyees$Maturite) -
+      S0 * exp(-q * options_nettoyees$Maturite),
+    0
+  )
+)
+
+options_nettoyees$Borne_superieure <- ifelse(
+  options_nettoyees$Type == "Call",
+  S0 * exp(-q * options_nettoyees$Maturite),
+  options_nettoyees$Strike *
+    exp(-options_nettoyees$r * options_nettoyees$Maturite)
+)
+
+options_nettoyees$Respect_bornes <- with(
+  options_nettoyees,
+  Mid >= Borne_inferieure &
+    Mid <= Borne_superieure
+)
+
+cat("Options respectant les bornes :",
+    sum(options_nettoyees$Respect_bornes), "\n")
+
+cat("Options hors bornes :",
+    sum(!options_nettoyees$Respect_bornes), "\n")
+```
+
+> **Analyse :**
+>
+> - Bornes utilisées, avec dividende q : max(S0·e^(−qτ) − K·e^(−rτ), 0) ≤ C ≤ S0·e^(−qτ) pour les calls, et max(K·e^(−rτ) − S0·e^(−qτ), 0) ≤ P ≤ K·e^(−rτ) pour les puts.
+> - **1 218 options respectent les bornes et 77 ne les respectent pas (6 %)**. Ce sont **76 calls très dans la monnaie** (K/S0 entre 0,15 et 0,85) et **1 put** (K/S0 = 1,24). Pour ces options, la valeur temps est presque nulle : le prix milieu tombe légèrement sous la valeur intrinsèque actualisée.
+> - La colonne `Respect_bornes` est enregistrée dans la base. **Au volet 2, on ne gardera que les options avec `Respect_bornes == TRUE`** : pour elles seules, l'équation de la volatilité implicite a une solution.
+
+# Partie 11 : Vérification avec Bid et Ask
+
+```{r}
+#---------------partie 11 : verification avec Bid et Ask---------------
+
+options_nettoyees$Diagnostic_cotation <- ifelse(
+  options_nettoyees$Ask < options_nettoyees$Borne_inferieure |
+    options_nettoyees$Bid > options_nettoyees$Borne_superieure,
+  "Violation certaine",
+  ifelse(
+    options_nettoyees$Bid >= options_nettoyees$Borne_inferieure &
+      options_nettoyees$Ask <= options_nettoyees$Borne_superieure,
+    "Conforme",
+    "Chevauchement"
+  )
+)
+
+print(table(options_nettoyees$Diagnostic_cotation))
+```
+
+> **Analyse :** ce test est plus fin que le précédent, car il utilise toute la fourchette [bid, ask] et pas seulement le prix milieu.
+>
+> - **986 options « Conforme »** : toute la fourchette bid-ask est dans les bornes.
+> - **309 options « Chevauchement »** : la fourchette coupe une borne. Ce sont surtout des options très dans ou très hors de la monnaie, dont le spread est large.
+> - **0 « Violation certaine »** : **aucune opportunité d'arbitrage réelle** n'existe sur le marché. Les 77 options « hors bornes » de la partie 10 viennent donc du **spread bid-ask**, pas d'une vraie erreur de prix : on ne pourrait pas gagner d'argent sans risque en les achetant à l'ask ou en les vendant au bid.
+
+# Partie 12 : Tableau descriptif des options
+
+```{r}
+#---------------partie 12 : tableau descriptif des options---------------
+
+tableau_descriptif <- options_nettoyees %>%
+  group_by(Maturity) %>%
+  summarise(
+    Nombre_options = n(),
+    Nombre_calls = sum(Type == "Call"),
+    Nombre_puts = sum(Type == "Put"),
+    Strike_min = min(Strike),
+    Strike_max = max(Strike),
+    Moneyness_min = min(Moneyness),
+    Moneyness_max = max(Moneyness),
+    .groups = "drop"
+  )
+
+print(tableau_descriptif)
+
+write.csv(
+  tableau_descriptif,
+  "tableau_descriptif_NDX.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  options_nettoyees,
+  "options_NDX_nettoyees.csv",
+  row.names = FALSE,
+  na = ""
+)
+```
+
+```{r, echo=FALSE}
+knitr::kable(tableau_descriptif, digits = 3,
+             caption = "Tableau descriptif de la base nettoyée (NDX, 30/11/2026)")
+```
+
+> **Analyse :**
+>
+> | Maturité | Jours | Options | Calls | Puts | Strikes | K/S0 |
+> |---|---|---|---|---|---|---|
+> | Déc. 2026 | 18 | 727 | 350 | 377 | 4 000 – 45 000 | 0,15 – 1,66 |
+> | Janv. 2027 | 46 | 399 | 204 | 195 | 5 000 – 40 000 | 0,18 – 1,48 |
+> | Mars 2027 | 109 | 169 | 75 | 94 | 5 000 – 42 000 | 0,18 – 1,55 |
+>
+> - La base finale contient **1 295 options** (629 calls et 666 puts) sur **3 maturités**, enregistrées dans `options_NDX_nettoyees.csv` avec la date de cotation, S0, r, q, le prix milieu, le spread et le diagnostic d'arbitrage.
+> - **La liquidité diminue avec la maturité** : il y a 4 fois plus d'options en décembre qu'en mars.
+> - La plage de strikes est très large autour de S0 = 27 065, ce qui permettra d'étudier le smile sur toute la plage de moneyness.
+
+# Résumé du volet 1
+
+| Étape | Résultat |
+|---|---|
+| Sous-jacent | Nasdaq-100 (NDX), options européennes CBOE, en USD |
+| Historique | 500 cours de clôture, du 02/12/2024 au 30/11/2026 (2 ans) |
+| Volatilité historique | **23,6 %** par an (rendement moyen 12,4 % par an) |
+| Chaîne d'options | 1 963 lignes CBOE → 3 maturités (18, 46, 109 jours) → 1 876 contrats |
+| Nettoyage | 1 391 échangées → **1 295 avec bid/ask valides** |
+| Prix retenu | Prix milieu (bid + ask)/2, synchrone avec S0 |
+| Taux / dividendes | r = 4,28 % à 4,37 % selon la maturité (U.S. Treasury) ; q = 0,7 % |
+| Non-arbitrage | 1 218 dans les bornes, 77 hors bornes (spread) ; **0 violation certaine** |
+
+**Conclusion :** la base est **complète** (aucune valeur manquante), **riche** (1 295 options sur 3 maturités) et **cohérente** (prix synchrones avec S0, aucun arbitrage réel). Elle est prête pour la calibration du volet 2, en ne gardant que les options qui respectent les bornes (`Respect_bornes == TRUE`) et, pour le smile, la zone 0,8 < K/S0 < 1,2, où les prix sont les plus précis. Les fichiers CSV permettent de relancer tout le projet sans retélécharger les données.
